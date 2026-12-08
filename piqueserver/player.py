@@ -230,7 +230,7 @@ class FeatureConnection(ServerConnection):
     def on_kill(self, killer: Optional['FeatureConnection'], _type: int,
                 grenade: None) -> None:
         self.streak = 0
-        if killer is None or self.team is killer.team:
+        if killer is None or self.is_teammate(killer):
             return
         if not grenade or grenade.name == 'grenade':
             # doesn't give streak kills on airstrikes (or other types of
@@ -272,16 +272,20 @@ class FeatureConnection(ServerConnection):
                     self.send_chat(
                         'You must wait before switching teams again')
                     return False
+        # a request is never moved to a team the scoreboard does not list:
+        # in SOLO or with one listed team, the other base team is unlisted
+        other_team = None if team.spectator else team.other
+        if (other_team is not None
+                and not self.protocol.is_team_listed(other_team)):
+            other_team = None
         if team.locked:
             self.send_chat('Team is locked')
-            if (not team.spectator and team.other is not None
-                    and not team.other.locked):
-                return team.other
+            if other_team is not None and not other_team.locked:
+                return other_team
             return False
         balanced_teams = self.protocol.balanced_teams
-        if (balanced_teams and not team.spectator
-                and team.other is not None):
-            other_team = team.other
+        if (balanced_teams and other_team is not None
+                and self.protocol.is_team_listed(team)):
             if other_team.count() < team.count() + 1 - balanced_teams:
                 if other_team.locked:
                     return False
