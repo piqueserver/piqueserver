@@ -61,8 +61,14 @@ How often the tip will be shown, in minutes. 0 means no tips. Default 5.
 max_players
 +++++++++++
 
-The maximum number of players on the server. Going over 32 players will break
-the vanilla AoS client, as is not designed to support more. Default 32.
+The maximum number of players on the server, bots included: 1 to 255.
+Default 32.
+
+Above 32 the server relies on the Player Limit protocol extension, which it
+offers by default. A client without it, the vanilla AoS client among them,
+cannot hold a 33rd player: on such a server it is kept on the spectators,
+sent nothing about the other players, and told in chat to update. With 32 or
+fewer, every client plays as before.
 
 game_mode
 +++++++++

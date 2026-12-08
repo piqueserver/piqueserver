@@ -39,7 +39,10 @@ tips_frequency = "5min"
 master = false
 
 # limit max number of players who can join.
-# must be 0 < max_players <= 32
+# must be 0 < max_players <= 255
+# Above 32 the server relies on the Player Limit protocol extension: a client
+# without it cannot hold a 33rd player, so it is kept on the spectators and
+# told to update.
 max_players = 32
 
 # messages from the server in-game will be prefixed with this string

@@ -66,7 +66,7 @@ class DummyPlayer():
 
     def acquire_player_id(self):
         """temporarily borrow a player ID to score"""
-        max_players = min(32, self.protocol.max_players)
+        max_players = self.protocol.get_max_players()
         if len(self.protocol.connections) >= max_players:
             try:
                 self.player_id = next(self.team.get_players()).player_id

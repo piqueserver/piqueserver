@@ -87,7 +87,7 @@ def current_state(protocol):
         },
         "scripts": scripts_option.get(),
         "players": players,
-        "maxPlayers": protocol.max_players,
+        "maxPlayers": protocol.get_max_players(),
         "scores": {
             "currentBlueScore": protocol.blue_team.score,
             "currentGreenScore": protocol.green_team.score,

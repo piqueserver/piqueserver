@@ -58,7 +58,8 @@ from piqueserver.bansubscribe import bans_config_urls
 from pyspades.bytes import NoDataLeft
 from pyspades.constants import (CTF_MODE, ERROR_SHUTDOWN, TC_MODE,
                                 EXTENSION_CHATTYPE, EXTENSION_KICKREASON,
-                                EXTENSION_TEAMSANDSCORES)
+                                EXTENSION_TEAMSANDSCORES,
+                                EXTENSION_PLAYERLIMIT, MAX_PLAYERS)
 from pyspades.master import MAX_SERVER_NAME_SIZE
 from pyspades.server import ServerProtocol, Team
 from pyspades.tools import make_server_identifier
@@ -132,7 +133,12 @@ fall_damage = config.option('fall_damage', default=True)
 teamswitch_interval = config.option(
     'teamswitch_interval', default="0sec", cast=cast_duration)
 teamswitch_allowed = config.option('teamswitch_allowed', default=True)
-max_players = config.option('max_players', default=20)
+# more than 32 needs the Player Limit extension, which is offered by default:
+# a client without it then only watches
+max_players = config.option(
+    'max_players', default=20,
+    validate=lambda n: (isinstance(n, int) and not isinstance(n, bool)
+                        and 0 < n <= MAX_PLAYERS))
 melee_damage = config.option('melee_damage', default=100)
 max_connections_per_ip = config.option('max_connections_per_ip', default=0)
 server_prefix = config.option('server_prefix', default='[*]')
@@ -279,6 +285,7 @@ class FeatureProtocol(ServerProtocol):
 
         self.available_proto_extensions = [
             (EXTENSION_TEAMSANDSCORES, 1),
+            (EXTENSION_PLAYERLIMIT, 1),
             (EXTENSION_CHATTYPE, 1),
             (EXTENSION_KICKREASON, 1),
         ]
@@ -768,7 +775,7 @@ class FeatureProtocol(ServerProtocol):
                 entry = {
                     "name": self.name,
                     "players_current": self.get_player_count(),
-                    "players_max": self.max_players,
+                    "players_max": self.get_max_players(),
                     "map": map_name,
                     "game_mode": self.get_mode_name(),
                     "game_version": "0.75",
