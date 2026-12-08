@@ -27,13 +27,16 @@ import traceback
 from pyspades.protocol import BaseProtocol
 from pyspades.constants import (
     CTF_MODE, TC_MODE, GAME_VERSION, MIN_TERRITORY_COUNT, MAX_TERRITORY_COUNT,
-    UPDATE_FREQUENCY, UPDATE_FPS, NETWORK_FPS)
+    UPDATE_FREQUENCY, UPDATE_FPS, NETWORK_FPS, MAX_LEGACY_PLAYERS,
+    MAX_PLAYERS, EXTENSION_PLAYERLIMIT, EXTENSION_TEAMSANDSCORES)
+from pyspades.ext_holds import ExtensionHolds
 from pyspades.types import IDPool
 from pyspades.master import MasterPool
 from pyspades.team import Team
 from pyspades.entities import Territory
 # importing tc_data is a quick hack since this file writes into it
-from pyspades.player import ServerConnection, check_nan, tc_data
+from pyspades.player import (ServerConnection, check_nan, tc_data,
+                             names_high_player, is_teams_and_scores)
 from pyspades import world
 from pyspades.bytes import ByteWriter
 from pyspades import contained as loaders
@@ -115,13 +118,16 @@ class ServerProtocol(BaseProtocol):
         # allocates peers for both clients and hosts. this is done at
         # enet-level, not application-level, so even for masterless-servers,
         # this should not allow additional players.
-        self.max_connections = self.max_players + 2 * len(self.master_hosts)
+        self.max_connections = (self.get_max_players()
+                                + 2 * len(self.master_hosts))
         BaseProtocol.__init__(self, *arg, **kw)
         self.entities = []
         self.players = {}
-        self.player_ids = IDPool()
+        # ids 0 to 254: 255 is the server, never a player
+        self.player_ids = IDPool(stop=MAX_PLAYERS)
 
         self._create_teams()
+        self._create_extension_holds()
 
         self.world = world.World()
         self.master_pool = MasterPool(protocol=self)
@@ -167,6 +173,53 @@ class ServerProtocol(BaseProtocol):
                            for team in (self.team_1, self.team_2)]
         self.solo = False
         self.teams_need_extension = False
+
+    def _create_extension_holds(self):
+        """separate, as _create_teams is, for the tests"""
+        self.extension_holds = ExtensionHolds(self)
+        self.register_extension_holds()
+
+    def register_extension_holds(self):
+        """the extensions a client must have, at times, to be shown the
+        game: one that lacks one of them while it is required is held on
+        the spectators, see pyspades.ext_holds. This is the place to add
+        another; a script does the same from its protocol's __init__."""
+        holds = self.extension_holds
+        # a client without it holds 32 players
+        holds.require_while(
+            EXTENSION_PLAYERLIMIT,
+            lambda: self.get_max_players() > MAX_LEGACY_PLAYERS,
+            name='Player Limit', unsafe=names_high_player)
+        # a client without it knows two teams, and in SOLO would take
+        # every player for a teammate
+        holds.require_while(
+            EXTENSION_TEAMSANDSCORES,
+            lambda: self.teams_need_extension,
+            name='Teams and Scores', unsafe=is_teams_and_scores)
+
+    def get_max_players(self):
+        """how many players the server seats, local connections included:
+        ``max_players``, up to the 255 of the Player Limit extension when
+        the server offers it and to 32 when it does not"""
+        try:
+            seats = int(self.max_players)
+        except (TypeError, ValueError):
+            seats = MAX_LEGACY_PLAYERS
+        limit = MAX_LEGACY_PLAYERS
+        for extension in self.available_proto_extensions or ():
+            if extension[0] == EXTENSION_PLAYERLIMIT:
+                limit = MAX_PLAYERS
+        return max(1, min(seats, limit))
+
+    def update_holds(self):
+        """hold the clients that lack an extension required now, and let
+        go those that nothing holds any more"""
+        holds = self.extension_holds
+        if not holds.all():
+            return
+        active = holds.active()
+        for connection in list(self.connections.values()):
+            connection.update_hold(active)
 
     def add_team(self, name, color):
         """add a team past the base two, for clients with the Teams and
@@ -329,7 +382,8 @@ class ServerProtocol(BaseProtocol):
         contained.write(writer)
         data = bytes(writer)
         packet = enet.Packet(data, flags)
-        for player in self.connections.values():
+        active = self.extension_holds.active()
+        for player in list(self.connections.values()):
             if player is sender or player.player_id is None:
                 continue
             if team is not None and player.team is not team:
@@ -339,14 +393,20 @@ class ServerProtocol(BaseProtocol):
             if player.saved_loaders is not None:
                 if save:
                     player.saved_loaders.append(data)
-            elif player.is_held() and not player.hold_allows(data):
-                # a client held on the spectators is sent nothing about
-                # another player; what a loading client would have saved is
-                # kept in case it negotiates the extension
-                if save:
-                    player.hold_back(data)
-            else:
+            elif not player.lacking_extensions():
                 player.peer.send(0, packet)
+            else:
+                # a client held on the spectators is sent nothing about
+                # another player; what a loading client would have saved
+                # is kept for when nothing holds it any more
+                out = player.filter_outgoing(data, active, save)
+                if out is None or player.disconnected:
+                    continue
+                if out is not data:
+                    out = enet.Packet(out, flags)
+                else:
+                    out = packet
+                player.peer.send(0, out)
 
     # backwards compatability
     def send_contained(self, *args, **kwargs):
@@ -424,6 +484,7 @@ class ServerProtocol(BaseProtocol):
             if time.monotonic() - self.last_network_update >= 1 / NETWORK_FPS:
                 self.last_network_update = self.world_time
                 try:
+                    self.update_holds()
                     self.update_scores()
                 except Exception:
                     traceback.print_exc()
@@ -461,7 +522,18 @@ class ServerProtocol(BaseProtocol):
         # we only want to send as many items of the player list as needed, so
         # we slice it off at the highest player id
         world_update.items = items[:highest_player_id+1]
-        self.broadcast_contained(world_update, unsequenced=True)
+        if highest_player_id < MAX_LEGACY_PLAYERS:
+            self.broadcast_contained(world_update, unsequenced=True)
+            return
+        # past 32 entries it is for the clients with Player Limit; the
+        # others, when they are not held, read the 32 players they hold
+        has_limit = lambda player: (
+            player.has_extension(EXTENSION_PLAYERLIMIT))
+        self.broadcast_contained(world_update, unsequenced=True,
+                                 rule=has_limit)
+        world_update.items = items[:MAX_LEGACY_PLAYERS]
+        self.broadcast_contained(world_update, unsequenced=True,
+                                 rule=lambda player: not has_limit(player))
 
     def set_map(self, map_obj):
         self.map = map_obj

@@ -78,6 +78,14 @@ ERROR_INVALID_NAME = 20
 # packet id is PACKET_EXT_BASE + ext_id.
 PACKET_EXT_BASE = 0x40
 
+# Player Limit: a client without the extension holds 32 players, ids 0 to
+# 31; with it up to 255, ids 0 to 254. 255 is the server, never a player.
+MAX_LEGACY_PLAYERS = 32
+MAX_PLAYERS = 255
+SERVER_PLAYER_ID = 255
+# what the server speaks as to a client that holds 32 players
+LEGACY_SERVER_PLAYER_ID = 35
+
 EXTENSION_TEAMSANDSCORES = 0x37
 EXTENSION_PLAYERLIMIT = 192
 EXTENSION_CHATTYPE = 193

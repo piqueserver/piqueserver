@@ -126,7 +126,8 @@ cdef class WorldUpdate(Loader):
     cpdef read(self, ByteReader reader):
         cdef list items = []
         self.items = items
-        for _ in range(32):
+        # 32 entries, or as many as there are players with Player Limit
+        while reader.dataLeft() >= 24:
             p_x = reader.readFloat(False)
             p_y = reader.readFloat(False)
             p_z = reader.readFloat(False)

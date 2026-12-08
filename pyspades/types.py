@@ -25,6 +25,7 @@ AttributeSet is used for testing if various settings are active
 MultikeyDict is used to make player names accessible by both id and name
 """
 
+import heapq
 import itertools
 from collections import deque
 
@@ -43,20 +44,35 @@ class IDPool:
     >>> p.put_back(11)
     >>> p.pop()
     11
+
+    The lowest free ID is given out first, so the IDs in use stay as low as
+    the number of them allows. With ``stop``, IDs end before it and ``pop``
+    raises ``IndexError`` when there is none left:
+
+    >>> p = IDPool(stop=2)
+    >>> p.pop(), p.pop()
+    (0, 1)
+    >>> p.pop()
+    Traceback (most recent call last):
+        ...
+    IndexError: no free ID
     """
 
-    def __init__(self, start=0):
+    def __init__(self, start=0, stop=None):
         self.free_ids = []
-        self.new_ids = itertools.count(start)
+        self.stop = stop
+        self.next_id = start
 
     def pop(self):
         if self.free_ids:
-            return self.free_ids.pop()
-        else:
-            return next(self.new_ids)
+            return heapq.heappop(self.free_ids)
+        if self.stop is not None and self.next_id >= self.stop:
+            raise IndexError('no free ID')
+        self.next_id += 1
+        return self.next_id - 1
 
     def put_back(self, id):
-        self.free_ids.append(id)
+        heapq.heappush(self.free_ids, id)
 
 
 class AttributeSet(set):

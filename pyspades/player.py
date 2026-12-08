@@ -14,7 +14,7 @@ from twisted.logger import Logger
 from pyspades import contained as loaders
 from pyspades import world
 from pyspades.collision import collision_3d, vector_collision
-from pyspades.bytes import ByteWriter
+from pyspades.bytes import ByteReader, ByteWriter
 from pyspades.common import Vertex3, get_color, make_color
 from pyspades.constants import *
 from pyspades.constants import (BLOCK_TOOL, CTF_MODE, ERROR_FULL,
@@ -26,6 +26,7 @@ from pyspades.constants import (BLOCK_TOOL, CTF_MODE, ERROR_FULL,
                                 RAPID_WINDOW_ENTRIES, SPADE_TOOL,
                                 TC_CAPTURE_DISTANCE, TC_MODE, WEAPON_KILL,
                                 WEAPON_TOOL, TOOL_INTERVAL_SPADE_TOOL_3X)
+from pyspades.ext_holds import ExtensionHolds
 from pyspades.mapgenerator import ProgressiveMapGenerator
 from pyspades.packet import call_packet_handler, register_packet_handler
 from pyspades.protocol import BaseConnection
@@ -41,9 +42,8 @@ tc_data = loaders.TCState()
 # special characters to replace in chat messages
 MSG_SPECIAL_CHARACTER_MAP = str.maketrans({'\r': ' ', '\n': ' '})
 
-# Teams and Scores: what a client held on the spectators, for want of the
-# extension, is still sent. Everything else is about another player, or is
-# kept until it negotiates the extension.
+# What a held client is still sent, see pyspades.ext_holds. Everything else
+# is about another player, or is kept until nothing holds the client.
 HOLD_ALLOWED_IDS = frozenset(loader.id for loader in (
     loaders.MapStart, loaders.MapChunk, loaders.StateData,
     loaders.HandShakeInit, loaders.VersionRequest,
@@ -59,11 +59,53 @@ HOLD_PLAYER_IDS = frozenset(loader.id for loader in (
 HOLD_SELF_IDS = frozenset(loader.id for loader in (
     loaders.PositionData, loaders.OrientationData, loaders.SetHP,
     loaders.Restock))
-# how many packets are kept for a held client that may still negotiate
+# how many packets are kept for a held client that may yet be let go
 HOLD_BACKLOG_LIMIT = 4096
 HOLD_NOTICE_INTERVAL = 15.0
-HOLD_NOTICE = ('This map needs a newer client: update yours to play. '
-               'Until then you can only watch.')
+HOLD_NOTICE = 'Outdated client (no {}): you can only watch. Update it to play.'
+# a held client that cannot hold its own player id is told it has this one:
+# it knows of no other player, so any id below 32 is free
+HOLD_ALIAS_ID = 1
+# how long the end of the map waits for the extensions of a client that
+# was asked for them, when what it is sent next depends on the answer
+EXT_INFO_GRACE = 3.0
+
+# every other packet of the base protocol that names a player in its first
+# byte: with HOLD_PLAYER_IDS, what Player Limit makes unsafe past id 31
+PLAYER_FIRST_IDS = HOLD_PLAYER_IDS | frozenset(loader.id for loader in (
+    loaders.GrenadePacket, loaders.BlockAction, loaders.BlockLine,
+    loaders.ChatMessage, loaders.IntelCapture, loaders.IntelPickup,
+    loaders.IntelDrop, loaders.ChangeTeam))
+WORLD_UPDATE_ITEM_SIZE = 24
+
+
+def names_high_player(connection, data: bytes) -> bool:
+    """Player Limit: whether the packet cannot go to a client that holds
+    32 players, because it names one past them or is a World Update with
+    more than 32 entries"""
+    packet_id = data[0]
+    if packet_id == loaders.WorldUpdate.id:
+        return len(data) > 1 + MAX_LEGACY_PLAYERS * WORLD_UPDATE_ITEM_SIZE
+    if packet_id == loaders.StateData.id:
+        # its own id, which a held client is told as HOLD_ALIAS_ID
+        return False
+    if packet_id not in PLAYER_FIRST_IDS or len(data) < 2:
+        return False
+    if packet_id == loaders.ChatMessage.id:
+        # past the players it holds, the server speaks to such a client
+        return (data[1] >= MAX_LEGACY_PLAYERS
+                and data[1] != connection._server_player_id()
+                and data[1] in connection.protocol.players)
+    if packet_id == loaders.KillAction.id and len(data) > 2 and (
+            MAX_LEGACY_PLAYERS <= data[2] < SERVER_PLAYER_ID):
+        return True
+    return MAX_LEGACY_PLAYERS <= data[1] < SERVER_PLAYER_ID
+
+
+def is_teams_and_scores(connection, data: bytes) -> bool:
+    """Teams and Scores: its packets, which a client without the extension
+    does not know"""
+    return data[0] == loaders.TeamsAndScoresTeams.id
 
 
 def check_nan(*values) -> bool:
@@ -119,13 +161,19 @@ class ServerConnection(BaseConnection):
     last_position_update = None
     local = False
     deaf = False
-    # Teams and Scores: whether the extension is negotiated, and the state
-    # of a client held on the spectators for want of it, see is_held
+    # the extensions negotiated: offered by the server and answered by
+    # the client, see has_extension
     _ext_info_received = False
-    _teams_and_scores = False
+    negotiated_extensions = {}  # type: Dict[int, int]
+    # the state of a client held on the spectators, see pyspades.ext_holds
+    _lacking_cache = None
+    _hold_entered = False
     _hold_backlog = None
     _hold_overflow = False
+    _hold_aliased = False
     _hold_notice_call = None
+    _map_done_at = None
+    _ext_info_sent = False
 
     def __init__(self, *arg, **kw) -> None:
         BaseConnection.__init__(self, *arg, **kw)
@@ -146,8 +194,7 @@ class ServerConnection(BaseConnection):
                       player=self, version=self.peer.eventData)
             self.disconnect(ERROR_WRONG_VERSION)
             return
-        max_players = min(32, self.protocol.max_players)
-        if len(self.protocol.connections) > max_players:
+        if len(self.protocol.connections) > self.protocol.get_max_players():
             self.disconnect(ERROR_FULL)
             return
         if self.protocol.max_connections_per_ip:
@@ -189,72 +236,154 @@ class ServerConnection(BaseConnection):
             offered = {}
         # negotiated only when the server offered it and the client has a
         # version of it
-        if (EXTENSION_TEAMSANDSCORES not in offered
-                or self.proto_extensions.get(EXTENSION_TEAMSANDSCORES, 0) < 1):
-            return
-        self._teams_and_scores = True
-        if (self.player_id is None or self.saved_loaders is not None
-                or self.map_data is not None):
+        self.negotiated_extensions = {
+            ext_id: version
+            for ext_id, version in self.proto_extensions.items()
+            if ext_id in offered and version >= 1}
+        self._lacking_cache = None
+        if not self._in_game():
             # still loading: the packets go out in their place in send_map
             return
         # the map was sent before the client answered: it gets now what it
         # could not be sent then
-        self._stop_hold_notice()
-        backlog, self._hold_backlog = self._hold_backlog, None
-        if self._hold_overflow:
-            # too much was held back to catch up: it has to load again
-            self.disconnect(reason='Please reconnect')
-            return
-        self._send_teams()
-        if backlog is not None:
-            # it was held on the spectators: the Existing Players and all
-            # that was kept from it since, in the order it happened
-            for data in backlog:
-                self.peer.send(
-                    0, enet.Packet(bytes(data), enet.PACKET_FLAG_RELIABLE))
-            if self.name is not None:
-                self._send_dead_players()
-        self._send_scores()
+        if self._hold_entered or self._hold_backlog is not None:
+            self.update_hold()
+        elif not self.is_held():
+            self._send_teams()
+            self._send_scores()
+
+    def has_extension(self, ext_id: int, version: int = 1) -> bool:
+        """whether this connection negotiated the extension: the server
+        offered it and the client has at least this version of it"""
+        return self.negotiated_extensions.get(ext_id, 0) >= version
 
     def has_teams_and_scores(self) -> bool:
         """whether this connection negotiated the Teams and Scores
         extension"""
-        return self._teams_and_scores is True
+        return self.has_extension(EXTENSION_TEAMSANDSCORES)
 
-    def is_held(self) -> bool:
-        """whether this client is held on the spectators: it lacks the Teams
-        and Scores extension on a map with more than two teams, or with none
-        (SOLO), which it could not show"""
-        return (getattr(self.protocol, 'teams_need_extension', False) is True
-                and not self.local and not self.has_teams_and_scores())
+    # the hold of a client that lacks a required extension: see
+    # pyspades.ext_holds for what it is and how an extension asks for it
 
-    def hold_allows(self, data: bytes) -> bool:
-        """whether a held client is sent this packet: the map, State Data,
-        the handshake, chat that is not another player's, and what is about
-        itself"""
-        data = bytes(data)
-        if not data:
-            return False
-        packet_id = data[0]
-        if packet_id in HOLD_ALLOWED_IDS or packet_id in HOLD_SELF_IDS:
-            return True
-        if len(data) < 2:
-            return False
-        if packet_id == loaders.ChatMessage.id:
-            if len(data) > 2 and data[2] not in (CHAT_ALL, CHAT_TEAM):
+    def _in_game(self) -> bool:
+        return (self.player_id is not None and self.saved_loaders is None
+                and self.map_data is None)
+
+    def lacking_extensions(self) -> list:
+        """the extensions that may be required which this client did not
+        negotiate. A local connection is nobody's client and lacks none."""
+        holds = getattr(self.protocol, 'extension_holds', None)
+        if self.local or not isinstance(holds, ExtensionHolds):
+            return ()
+        cache = self._lacking_cache
+        if cache is None or cache[0] != holds.generation:
+            cache = self._lacking_cache = (holds.generation, [
+                hold for hold in holds.all()
+                if not self.has_extension(hold.ext_id, hold.version)])
+        return cache[1]
+
+    def missing_extensions(self, active=None) -> list:
+        """the extensions required right now that this client lacks"""
+        lacking = self.lacking_extensions()
+        if not lacking:
+            return ()
+        if active is None:
+            active = self.protocol.extension_holds.active()
+        return [hold for hold in lacking if hold in active]
+
+    def is_held(self, active=None) -> bool:
+        """whether this client is held on the spectators, for lacking an
+        extension that is required right now"""
+        return bool(self.missing_extensions(active))
+
+    def _is_unsafe(self, data: bytes) -> bool:
+        for hold in self.lacking_extensions():
+            if hold.unsafe is not None and hold.unsafe(self, data):
                 return True
-            return (data[1] == self.player_id
-                    or data[1] not in self.protocol.players)
-        if packet_id == loaders.KillAction.id:
-            return (len(data) > 2 and data[1] == self.player_id
-                    and data[2] == self.player_id)
-        if packet_id in HOLD_PLAYER_IDS:
-            return data[1] == self.player_id
         return False
 
+    def _hold_id(self) -> int:
+        """the id a held client is told it has: its own if it can hold it"""
+        if (self.player_id < MAX_LEGACY_PLAYERS
+                or self.has_extension(EXTENSION_PLAYERLIMIT)):
+            return self.player_id
+        return HOLD_ALIAS_ID
+
+    def hold_filter(self, data: bytes) -> Optional[bytes]:
+        """what a held client is sent of this packet, or None for nothing.
+        It is sent the map, State Data without who carries the intel, the
+        handshake, chat that is not another player's, and what is about
+        itself, under an id it can hold."""
+        data = bytes(data)
+        if not data:
+            return None
+        packet_id = data[0]
+        if packet_id == loaders.StateData.id:
+            return self._hold_state_data(data)
+        if packet_id in HOLD_ALLOWED_IDS or packet_id in HOLD_SELF_IDS:
+            return data
+        if len(data) < 2:
+            return None
+        own = self.player_id
+        if packet_id == loaders.ChatMessage.id:
+            # what the server says; a player's chat is not relayed to it
+            if data[1] == self._server_player_id():
+                return data
+            if data[1] == own:
+                return self._hold_own(data, 1)
+            if len(data) > 2 and data[2] not in (CHAT_ALL, CHAT_TEAM):
+                return data
+            return None if data[1] in self.protocol.players else data
+        if packet_id == loaders.KillAction.id:
+            if len(data) > 2 and data[1] == own and data[2] == own:
+                return self._hold_own(data, 1, 2)
+            return None
+        if packet_id in HOLD_PLAYER_IDS and data[1] == own:
+            return self._hold_own(data, 1)
+        return None
+
+    def hold_allows(self, data: bytes) -> bool:
+        """whether a held client is sent this packet"""
+        return self.hold_filter(data) is not None
+
+    def _hold_own(self, data: bytes, *positions: int) -> bytes:
+        told = self._hold_id()
+        if told == self.player_id:
+            return data
+        self._hold_aliased = True
+        data = bytearray(data)
+        for position in positions:
+            data[position] = told
+        return bytes(data)
+
+    def _hold_state_data(self, data: bytes) -> bytes:
+        # the intel a player carries is shown where it lies when nobody
+        # has it: at its base
+        try:
+            state_data = loaders.StateData(ByteReader(data[1:]))
+            state = state_data.state
+            if state.id == CTF_MODE:
+                if state.team2_has_intel:
+                    state.team2_has_intel = False
+                    state.team1_flag_x = state.team1_base_x
+                    state.team1_flag_y = state.team1_base_y
+                    state.team1_flag_z = state.team1_base_z
+                if state.team1_has_intel:
+                    state.team1_has_intel = False
+                    state.team2_flag_x = state.team2_base_x
+                    state.team2_flag_y = state.team2_base_y
+                    state.team2_flag_z = state.team2_base_z
+                writer = ByteWriter()
+                state_data.write(writer)
+                data = bytes(writer)
+        except Exception:
+            log.failure("could not read the State Data of {player}",
+                        player=self)
+        return self._hold_own(data, 1)
+
     def hold_back(self, data: bytes) -> None:
-        """keep a packet a held client was not sent, for the day it
-        negotiates the extension"""
+        """keep a packet a held client was not sent, for when nothing
+        holds it any more"""
         if self._hold_backlog is None or self._hold_overflow:
             return
         if len(self._hold_backlog) >= HOLD_BACKLOG_LIMIT:
@@ -263,13 +392,111 @@ class ServerConnection(BaseConnection):
             return
         self._hold_backlog.append(data)
 
+    def filter_outgoing(self, data: bytes, active=None,
+                        save: bool = False) -> Optional[bytes]:
+        """what this client is sent of a packet, or None for nothing: a
+        client with every extension, all of it. ``save`` keeps what a held
+        client is not sent for when it is let go."""
+        lacking = self.lacking_extensions()
+        if not lacking:
+            return data
+        if active is None:
+            active = self.protocol.extension_holds.active()
+        in_game = self._in_game()
+        held = False
+        for hold in lacking:
+            if hold in active:
+                held = True
+                break
+        if not held:
+            if in_game and (self._hold_entered
+                            or self._hold_backlog is not None):
+                # let go: what was kept goes first
+                self._release_hold()
+                if self.disconnected:
+                    return None
+            return None if self._is_unsafe(data) else data
+        if in_game and self._hold_backlog is None:
+            # held from now on; update_hold does the rest
+            self._hold_backlog = []
+        out = self.hold_filter(data)
+        if out is not None and self._is_unsafe(out):
+            out = None
+        if out is None and save and in_game:
+            self.hold_back(data)
+        return out
+
     def send_contained(self, contained, sequence=False):
-        if self.is_held():
-            writer = ByteWriter()
-            contained.write(writer)
-            if not self.hold_allows(bytes(writer)):
-                return
-        BaseConnection.send_contained(self, contained, sequence)
+        if not self.lacking_extensions():
+            return BaseConnection.send_contained(self, contained, sequence)
+        if self.disconnected:
+            return
+        writer = ByteWriter()
+        contained.write(writer)
+        data = self.filter_outgoing(bytes(writer))
+        if data is None or self.disconnected:
+            return
+        flags = (enet.PACKET_FLAG_UNSEQUENCED if sequence
+                 else enet.PACKET_FLAG_RELIABLE)
+        self.peer.send(0, enet.Packet(data, flags))
+
+    def update_hold(self, active=None) -> None:
+        """hold this client, or let it go, as what is required now says.
+        Called when it negotiates and from the update loop."""
+        if not self._in_game() or self.disconnected:
+            return
+        if self.is_held(active):
+            if not self._hold_entered:
+                self._enter_hold()
+        elif self._hold_entered or self._hold_backlog is not None:
+            self._release_hold()
+
+    def _enter_hold(self) -> None:
+        self._hold_entered = True
+        if self._hold_backlog is None:
+            self._hold_backlog = []
+        if self.team is not None and not self.team.spectator:
+            # it was playing when the extension became required
+            self.set_team(self.protocol.team_spectator)
+        self._start_hold_notice()
+
+    def _release_hold(self) -> None:
+        """send a client that is held no more what it was not sent"""
+        self._stop_hold_notice()
+        self._hold_entered = False
+        backlog, self._hold_backlog = self._hold_backlog, None
+        if self._hold_overflow or self._hold_aliased:
+            # too much was kept to catch up, or it was told another id
+            # than its own: it has to load again
+            self._hold_overflow = self._hold_aliased = False
+            self.disconnect(reason='Please reconnect')
+            return
+        # Teams before any Existing Player, as when joining; then the
+        # Existing Players and all that was kept since, in the order it
+        # happened; then what is so now, and the scores
+        self._send_teams()
+        for data in backlog or ():
+            data = bytes(data)
+            if self._is_unsafe(data):
+                continue
+            self.peer.send(0, enet.Packet(data, enet.PACKET_FLAG_RELIABLE))
+        if backlog is not None:
+            self._send_intel_carriers()
+            if self.name is not None:
+                self._send_dead_players()
+        self._send_scores()
+
+    def _send_intel_carriers(self) -> None:
+        # State Data did not say who carries the intel
+        if self.protocol.game_mode != CTF_MODE:
+            return
+        for team in (self.protocol.team_1, self.protocol.team_2):
+            flag = team.flag
+            carrier = flag.player if flag is not None else None
+            if carrier is not None:
+                intel_pickup = loaders.IntelPickup()
+                intel_pickup.player_id = carrier.player_id
+                self.send_contained(intel_pickup)
 
     def _start_hold_notice(self) -> None:
         self._stop_hold_notice()
@@ -282,11 +509,29 @@ class ServerConnection(BaseConnection):
 
     def _hold_notice(self) -> None:
         self._hold_notice_call = None
-        if self.disconnected or not self.is_held():
+        if self.disconnected:
             return
-        self.send_chat(HOLD_NOTICE)
+        missing = self.missing_extensions()
+        if not missing:
+            return
+        # all that it lacks in one message, which is all it is told
+        self.send_chat(HOLD_NOTICE.format(
+            ', '.join(hold.name for hold in missing)))
         self._hold_notice_call = reactor.callLater(
             HOLD_NOTICE_INTERVAL, self._hold_notice)
+
+    def _awaits_ext_info(self) -> bool:
+        """whether the end of the map should wait for this client's
+        extensions: it was asked for them, has not answered, and would be
+        held, and told an id, on the strength of the answer"""
+        if self._ext_info_received or self.local or not self.client_info:
+            return False
+        if not self._ext_info_sent or not self.is_held():
+            return False
+        now = reactor.seconds()
+        if self._map_done_at is None:
+            self._map_done_at = now
+        return now - self._map_done_at < EXT_INFO_GRACE
 
     def _may_join(self, team: Optional[Team]) -> bool:
         """whether a request from the client for this team is granted. An
@@ -860,7 +1105,9 @@ class ServerConnection(BaseConnection):
             for player in self.protocol.players.values():
                 if not player.deaf:
                     if team is None or team is player.team:
-                        # a held client is not sent it, see hold_allows
+                        if player is not self and player.is_held():
+                            # nothing about another player
+                            continue
                         player.send_contained(contained)
             self.on_chat_sent(value, global_message)
 
@@ -933,6 +1180,7 @@ class ServerConnection(BaseConnection):
             ext_info.extensions = list(getattr(
                 self.protocol, 'available_proto_extensions', None) or ())
             self.send_contained(ext_info)
+            self._ext_info_sent = True
         self.on_client_info()
 
     @property
@@ -1173,8 +1421,11 @@ class ServerConnection(BaseConnection):
 
     def reset(self) -> None:
         self._stop_hold_notice()
+        self._hold_entered = False
         self._hold_backlog = None
         self._hold_overflow = False
+        self._hold_aliased = False
+        self._map_done_at = None
         if self.spawn_call is not None:
             self.spawn_call.cancel()
             self.spawn_call = None
@@ -1278,6 +1529,8 @@ class ServerConnection(BaseConnection):
 
     def _connection_ack(self) -> None:
         self._send_connection_data()
+        if self.disconnected:
+            return
         self.send_map(ProgressiveMapGenerator(self.protocol.map))
         if not self.client_info:
             handshake_init = loaders.HandShakeInit()
@@ -1299,7 +1552,13 @@ class ServerConnection(BaseConnection):
                 existing_player.color = make_color(*player.color)
                 saved_loaders.append(existing_player.generate())
 
-            self.player_id = self.protocol.player_ids.pop()
+            try:
+                self.player_id = self.protocol.player_ids.pop()
+            except IndexError:
+                # every id is given out: 255 is never a player
+                self.saved_loaders = None
+                self.disconnect(ERROR_FULL)
+                return
             self.protocol.update_master()
 
         # send initial data
@@ -1438,27 +1697,28 @@ class ServerConnection(BaseConnection):
             return
 
         if not self.map_data.data_left():
+            if self._awaits_ext_info():
+                return
             log.debug("done sending map data to {player}", player=self)
             self.map_data = None
             saved_loaders, self.saved_loaders = self.saved_loaders or [], None
-            held = self.is_held()
-            if held:
-                # it is sent State Data and what is about itself; the rest
-                # waits in case it negotiates the extension
-                self._hold_backlog = []
-                self._hold_overflow = False
+            self._hold_backlog = None
+            self._hold_overflow = self._hold_aliased = False
             # Teams goes before the first Existing Player, the full Scores
-            # after State Data and after any older one saved meanwhile
+            # after State Data and after any older one saved meanwhile. A
+            # held client is sent State Data and what is about itself; the
+            # rest is kept for when nothing holds it any more
             self._send_teams()
+            active = self.protocol.extension_holds.active() if (
+                self.lacking_extensions()) else ()
             for data in saved_loaders:
-                if held and not self.hold_allows(data):
-                    self.hold_back(data)
+                data = self.filter_outgoing(bytes(data), active, save=True)
+                if data is None:
                     continue
-                packet = enet.Packet(bytes(data), enet.PACKET_FLAG_RELIABLE)
+                packet = enet.Packet(data, enet.PACKET_FLAG_RELIABLE)
                 self.peer.send(0, packet)
             self._send_scores()
-            if held:
-                self._start_hold_notice()
+            self.update_hold(active or None)
             self.on_join()
             return
         for _ in range(10):
@@ -1498,7 +1758,7 @@ class ServerConnection(BaseConnection):
             else:
                 value = OPENSPADES_CHATTYPES[custom_type] + value
 
-            chat_message.player_id = 35
+            chat_message.player_id = self._server_player_id()
             prefix = ''
 
         elif not global_message:
@@ -1506,8 +1766,7 @@ class ServerConnection(BaseConnection):
             prefix = ''
         else:
             chat_message.chat_type = CHAT_TEAM
-            # 34 is guaranteed to be out of range!
-            chat_message.player_id = 35
+            chat_message.player_id = self._server_player_id()
             prefix = self.protocol.server_prefix + ' '
 
         lines = textwrap.wrap(value, MAX_CHAT_SIZE - len(prefix) - 1)
@@ -1515,6 +1774,16 @@ class ServerConnection(BaseConnection):
         for line in lines:
             chat_message.value = '{}{}'.format(prefix, line)
             self.send_contained(chat_message)
+
+    def _server_player_id(self) -> int:
+        """the player id the server speaks as: 255, which Player Limit
+        keeps for it, or one past the 32 players an older client holds"""
+        if self.has_extension(EXTENSION_PLAYERLIMIT):
+            return SERVER_PLAYER_ID
+        if self.player_id == LEGACY_SERVER_PLAYER_ID:
+            # not its own, when the bots took it that far
+            return LEGACY_SERVER_PLAYER_ID - 1
+        return LEGACY_SERVER_PLAYER_ID
 
     def send_chat_warning(self, message):
         """
