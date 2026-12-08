@@ -27,7 +27,7 @@ import traceback
 from pyspades.protocol import BaseProtocol
 from pyspades.constants import (
     CTF_MODE, TC_MODE, GAME_VERSION, MIN_TERRITORY_COUNT, MAX_TERRITORY_COUNT,
-    UPDATE_FREQUENCY, UPDATE_FPS, NETWORK_FPS, EXTENSION_TEAMSANDSCORES)
+    UPDATE_FREQUENCY, UPDATE_FPS, NETWORK_FPS)
 from pyspades.types import IDPool
 from pyspades.master import MasterPool
 from pyspades.team import Team
@@ -42,6 +42,20 @@ from pyspades.mapgenerator import ProgressiveMapGenerator
 from twisted.logger import Logger
 
 log = Logger()
+
+# Teams and Scores: team entries are ids 0 to 253, 255 being the spectators
+MAX_TEAMS = 254
+
+
+def clamp_score(value, low=-0x80000000, high=0x7FFFFFFF):
+    """a score as the Scores packet can carry it: an integer in range, 0
+    for anything that is not a number"""
+    try:
+        value = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return min(max(value, low), high)
+
 
 NICKNAME_SPECIAL_CHARS = str.maketrans({
     '%': '',
@@ -87,9 +101,14 @@ class ServerProtocol(BaseProtocol):
     master_hosts: List[MasterHostDict]
     # Teams and Scores extension: how many teams the scoreboard lists. None
     # keeps the base protocol's two teams, 0 is SOLO (one list, team 0).
-    # Teams past the listed ones are sent as unlisted. Clients take it once
-    # per map, so a change applies from the next map.
+    # Teams past the listed ones are sent as unlisted. Teams are fixed for a
+    # map: this and add_team are read when a map is set, see _latch_teams.
     scoreboard_teams = None
+    # the extensions offered to clients, as (id, version) pairs
+    available_proto_extensions = ()
+    # what the map set last is played with, see _latch_teams
+    solo = False
+    teams_need_extension = False
 
     def __init__(self, *arg, **kw):
         # +2 to allow server->master and master->server connection since enet
@@ -142,11 +161,21 @@ class ServerProtocol(BaseProtocol):
         self.team_2.other = self.team_1
         self.extra_teams = []
         self._sent_scores = ({}, {}, 0)
+        # until a map is set: the base protocol's two teams, both listed
+        self._listed_teams = 2
+        self._map_teams = [(team, team.color, team.name)
+                           for team in (self.team_1, self.team_2)]
+        self.solo = False
+        self.teams_need_extension = False
 
     def add_team(self, name, color):
         """add a team past the base two, for clients with the Teams and
-        Scores extension. It has no intel, base or territory, and other
-        clients see its players as spectators."""
+        Scores extension. It has no intel, base or territory. Teams are fixed
+        for a map, so it exists for clients, and can be joined, from the next
+        map set. On a map with more than two teams a client without the
+        extension is kept on the spectators and told to update."""
+        if 2 + len(self.extra_teams) >= MAX_TEAMS:
+            raise ValueError("there are at most {} teams".format(MAX_TEAMS))
         team = self.team_class(2 + len(self.extra_teams), name, color,
                                False, self)
         team.initialize()
@@ -158,41 +187,71 @@ class ServerProtocol(BaseProtocol):
         """every team but the spectators, in id order"""
         return [self.team_1, self.team_2] + self.extra_teams
 
-    def is_team_listed(self, team):
-        """whether the scoreboard lists the team, so a player may join it"""
-        if team.spectator:
-            return False
-        listed = self.scoreboard_teams
-        if listed is None:
+    def _latch_teams(self):
+        """fix the teams for the map being set: how many the scoreboard
+        lists, and every team with its colour and name. Clients take the
+        teams once per map, so ``scoreboard_teams``, ``add_team`` and a
+        team's colour or name are only read here."""
+        teams = self.get_playing_teams()[:MAX_TEAMS]
+        wanted = self.scoreboard_teams
+        if wanted is None:
             listed = 2
-        return team.id < max(listed, 1)
+        else:
+            try:
+                listed = int(wanted)
+            except (TypeError, ValueError, OverflowError):
+                listed = 2
+            clamped = min(max(listed, 0), len(teams))
+            if clamped != wanted:
+                log.warn("scoreboard_teams is {wanted!r} with {count} teams: "
+                         "listing {listed}", wanted=wanted, count=len(teams),
+                         listed=clamped)
+            listed = clamped
+        self._listed_teams = listed
+        self._map_teams = [(team, team.color, team.name) for team in teams]
+        self.solo = listed == 0
+        # a client without the extension knows two teams, and in SOLO would
+        # take every player for a teammate
+        self.teams_need_extension = len(teams) > 2 or listed == 0
+
+    def get_map_teams(self):
+        """the teams of the current map, in id order: those clients with the
+        Teams and Scores extension have an entry for"""
+        return [team for team, _, _ in self._map_teams]
+
+    def is_team_listed(self, team):
+        """whether the scoreboard of the current map lists the team, so a
+        player may join it"""
+        if team is None or team.spectator:
+            return False
+        teams = self._map_teams
+        return (0 <= team.id < min(max(self._listed_teams, 1), len(teams))
+                and teams[team.id][0] is team)
 
     def make_teams_packet(self):
-        """the Teams packet of the Teams and Scores extension, or None when
-        the map has the base protocol's two listed teams"""
-        teams = self.get_playing_teams()
-        listed = self.scoreboard_teams
-        if listed is None:
-            if not self.extra_teams:
-                return None
-            listed = 2
-        if not 0 <= listed <= len(teams):
-            raise ValueError("scoreboard_teams must be at most the {} teams "
-                             "there are".format(len(teams)))
+        """the Teams packet of the Teams and Scores extension for the
+        current map, or None when it has the base protocol's two listed
+        teams"""
+        listed = self._listed_teams
+        teams = self._map_teams
+        if listed == 2 and len(teams) == 2:
+            return None
         packet = loaders.TeamsAndScoresTeams()
         packet.listed = listed
         packet.unlisted = len(teams) - max(listed, 1)
-        packet.entries = [(team.color, team.name) for team in teams]
+        packet.entries = [(color, name) for _, color, name in teams]
         return packet
 
     def get_target_score(self):
         """the score that wins, 0 for none"""
-        return max(self.max_score or 0, 0)
+        return clamp_score(self.max_score, 0, 0xFFFFFFFF)
 
     def _get_scores(self):
-        teams = {team.id: team.score or 0 for team in self.get_playing_teams()}
-        players = {player.player_id: player.kills
-                   for player in self.players.values()}
+        teams = {team.id: clamp_score(team.score)
+                 for team in self.get_map_teams()}
+        players = {player_id: clamp_score(player.kills)
+                   for player_id, player in self.players.items()
+                   if isinstance(player_id, int) and 0 <= player_id < 255}
         return teams, players, self.get_target_score()
 
     def make_scores_packet(self):
@@ -228,9 +287,7 @@ class ServerProtocol(BaseProtocol):
         # not saved for a client still loading the map: it gets every score
         # once the map is sent
         self.broadcast_contained(
-            packet,
-            rule=lambda player:
-                EXTENSION_TEAMSANDSCORES in player.proto_extensions)
+            packet, rule=lambda player: player.has_teams_and_scores())
 
     @property
     def blue_team(self):
@@ -282,6 +339,12 @@ class ServerProtocol(BaseProtocol):
             if player.saved_loaders is not None:
                 if save:
                     player.saved_loaders.append(data)
+            elif player.is_held() and not player.hold_allows(data):
+                # a client held on the spectators is sent nothing about
+                # another player; what a loading client would have saved is
+                # kept in case it negotiates the extension
+                if save:
+                    player.hold_back(data)
             else:
                 player.peer.send(0, packet)
 
@@ -341,10 +404,13 @@ class ServerProtocol(BaseProtocol):
 
             BaseProtocol.update(self)
             # Map transfer
-            for player in self.connections.values():
+            for player in list(self.connections.values()):
                 if (player.map_data is not None and
                         not player.peer.reliableDataInTransit):
-                    player.continue_map_transfer()
+                    try:
+                        player.continue_map_transfer()
+                    except Exception:
+                        traceback.print_exc()
             # Update world
             while (time.monotonic() - self.world_time) > UPDATE_FREQUENCY:
                 self.loop_count += 1
@@ -357,7 +423,10 @@ class ServerProtocol(BaseProtocol):
             # Update network
             if time.monotonic() - self.last_network_update >= 1 / NETWORK_FPS:
                 self.last_network_update = self.world_time
-                self.update_scores()
+                try:
+                    self.update_scores()
+                except Exception:
+                    traceback.print_exc()
                 self.update_network()
 
             # Notify if update uses more than 70% of time budget
@@ -400,6 +469,10 @@ class ServerProtocol(BaseProtocol):
         self.on_map_change(map_obj)
         for team in self.get_playing_teams():
             team.initialize()
+        # the teams are fixed from here to the next map, and every client
+        # starts it with no score and no target
+        self._latch_teams()
+        self._sent_scores = ({}, {}, 0)
         if self.game_mode == TC_MODE:
             self.reset_tc()
         self.players = {}

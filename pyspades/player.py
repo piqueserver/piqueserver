@@ -14,6 +14,7 @@ from twisted.logger import Logger
 from pyspades import contained as loaders
 from pyspades import world
 from pyspades.collision import collision_3d, vector_collision
+from pyspades.bytes import ByteWriter
 from pyspades.common import Vertex3, get_color, make_color
 from pyspades.constants import *
 from pyspades.constants import (BLOCK_TOOL, CTF_MODE, ERROR_FULL,
@@ -39,6 +40,31 @@ tc_data = loaders.TCState()
 
 # special characters to replace in chat messages
 MSG_SPECIAL_CHARACTER_MAP = str.maketrans({'\r': ' ', '\n': ' '})
+
+# Teams and Scores: what a client held on the spectators, for want of the
+# extension, is still sent. Everything else is about another player, or is
+# kept until it negotiates the extension.
+HOLD_ALLOWED_IDS = frozenset(loader.id for loader in (
+    loaders.MapStart, loaders.MapChunk, loaders.StateData,
+    loaders.HandShakeInit, loaders.VersionRequest,
+    loaders.ProtocolExtensionInfo))
+# server to client packets that start with the id of the player they are
+# about, after the packet id
+HOLD_PLAYER_IDS = frozenset(loader.id for loader in (
+    loaders.InputData, loaders.WeaponInput, loaders.SetTool,
+    loaders.SetColor, loaders.ExistingPlayer, loaders.ShortPlayerData,
+    loaders.CreatePlayer, loaders.KillAction, loaders.PlayerLeft,
+    loaders.WeaponReload, loaders.ChangeWeapon))
+# server to client packets for the player itself, with no player id
+HOLD_SELF_IDS = frozenset(loader.id for loader in (
+    loaders.PositionData, loaders.OrientationData, loaders.SetHP,
+    loaders.Restock))
+# how many packets are kept for a held client that may still negotiate
+HOLD_BACKLOG_LIMIT = 4096
+HOLD_NOTICE_INTERVAL = 15.0
+HOLD_NOTICE = ('This map needs a newer client: update yours to play. '
+               'Until then you can only watch.')
+
 
 def check_nan(*values) -> bool:
     for value in values:
@@ -92,6 +118,14 @@ class ServerConnection(BaseConnection):
     map_data = None
     last_position_update = None
     local = False
+    deaf = False
+    # Teams and Scores: whether the extension is negotiated, and the state
+    # of a client held on the spectators for want of it, see is_held
+    _ext_info_received = False
+    _teams_and_scores = False
+    _hold_backlog = None
+    _hold_overflow = False
+    _hold_notice_call = None
 
     def __init__(self, *arg, **kw) -> None:
         BaseConnection.__init__(self, *arg, **kw)
@@ -139,37 +173,179 @@ class ServerConnection(BaseConnection):
 
     @register_packet_handler(loaders.ProtocolExtensionInfo)
     def on_ext_info_received(self, contained: loaders.ProtocolExtensionInfo) -> None:
+        if self._ext_info_received:
+            # extensions are negotiated once per connection
+            log.debug("ignoring a second extinfo from {player}", player=self)
+            return
+        self._ext_info_received = True
         self.proto_extensions = dict(contained.extensions)
         log.debug("received extinfo {extinfo} from {player}",
                   extinfo=self.proto_extensions,
                   player=self)
-        if (self.player_id is not None and self.saved_loaders is None
-                and self.map_data is None):
-            # the map was sent before the client answered: its Teams and
-            # Scores packets could not go out in their place, so they go now
-            self._send_teams()
-            self._send_scores()
+        try:
+            offered = dict(getattr(self.protocol,
+                                   'available_proto_extensions', None) or ())
+        except (TypeError, ValueError):
+            offered = {}
+        # negotiated only when the server offered it and the client has a
+        # version of it
+        if (EXTENSION_TEAMSANDSCORES not in offered
+                or self.proto_extensions.get(EXTENSION_TEAMSANDSCORES, 0) < 1):
+            return
+        self._teams_and_scores = True
+        if (self.player_id is None or self.saved_loaders is not None
+                or self.map_data is not None):
+            # still loading: the packets go out in their place in send_map
+            return
+        # the map was sent before the client answered: it gets now what it
+        # could not be sent then
+        self._stop_hold_notice()
+        backlog, self._hold_backlog = self._hold_backlog, None
+        if self._hold_overflow:
+            # too much was held back to catch up: it has to load again
+            self.disconnect(reason='Please reconnect')
+            return
+        self._send_teams()
+        if backlog is not None:
+            # it was held on the spectators: the Existing Players and all
+            # that was kept from it since, in the order it happened
+            for data in backlog:
+                self.peer.send(
+                    0, enet.Packet(bytes(data), enet.PACKET_FLAG_RELIABLE))
+            if self.name is not None:
+                self._send_dead_players()
+        self._send_scores()
 
-    def _may_join(self, team: Team) -> bool:
-        """an unlisted team is the server's to fill: a client may ask for
-        the spectators or a team on the scoreboard. A script that returns a
-        team from on_team_join is the server choosing."""
-        return (self.local or team.spectator
-                or self.protocol.is_team_listed(team))
+    def has_teams_and_scores(self) -> bool:
+        """whether this connection negotiated the Teams and Scores
+        extension"""
+        return self._teams_and_scores is True
+
+    def is_held(self) -> bool:
+        """whether this client is held on the spectators: it lacks the Teams
+        and Scores extension on a map with more than two teams, or with none
+        (SOLO), which it could not show"""
+        return (getattr(self.protocol, 'teams_need_extension', False) is True
+                and not self.local and not self.has_teams_and_scores())
+
+    def hold_allows(self, data: bytes) -> bool:
+        """whether a held client is sent this packet: the map, State Data,
+        the handshake, chat that is not another player's, and what is about
+        itself"""
+        data = bytes(data)
+        if not data:
+            return False
+        packet_id = data[0]
+        if packet_id in HOLD_ALLOWED_IDS or packet_id in HOLD_SELF_IDS:
+            return True
+        if len(data) < 2:
+            return False
+        if packet_id == loaders.ChatMessage.id:
+            if len(data) > 2 and data[2] not in (CHAT_ALL, CHAT_TEAM):
+                return True
+            return (data[1] == self.player_id
+                    or data[1] not in self.protocol.players)
+        if packet_id == loaders.KillAction.id:
+            return (len(data) > 2 and data[1] == self.player_id
+                    and data[2] == self.player_id)
+        if packet_id in HOLD_PLAYER_IDS:
+            return data[1] == self.player_id
+        return False
+
+    def hold_back(self, data: bytes) -> None:
+        """keep a packet a held client was not sent, for the day it
+        negotiates the extension"""
+        if self._hold_backlog is None or self._hold_overflow:
+            return
+        if len(self._hold_backlog) >= HOLD_BACKLOG_LIMIT:
+            self._hold_backlog = []
+            self._hold_overflow = True
+            return
+        self._hold_backlog.append(data)
+
+    def send_contained(self, contained, sequence=False):
+        if self.is_held():
+            writer = ByteWriter()
+            contained.write(writer)
+            if not self.hold_allows(bytes(writer)):
+                return
+        BaseConnection.send_contained(self, contained, sequence)
+
+    def _start_hold_notice(self) -> None:
+        self._stop_hold_notice()
+        self._hold_notice()
+
+    def _stop_hold_notice(self) -> None:
+        call, self._hold_notice_call = self._hold_notice_call, None
+        if call is not None and call.active():
+            call.cancel()
+
+    def _hold_notice(self) -> None:
+        self._hold_notice_call = None
+        if self.disconnected or not self.is_held():
+            return
+        self.send_chat(HOLD_NOTICE)
+        self._hold_notice_call = reactor.callLater(
+            HOLD_NOTICE_INTERVAL, self._hold_notice)
+
+    def _may_join(self, team: Optional[Team]) -> bool:
+        """whether a request from the client for this team is granted. An
+        unlisted team is the server's to fill: a client may ask for the
+        spectators or a team on the scoreboard, and a held client only for
+        the spectators. A script that returns a team from on_team_join is
+        the server choosing, and so is a local connection."""
+        if team is None:
+            return False
+        if self.local or team.spectator:
+            return True
+        return not self.is_held() and bool(self.protocol.is_team_listed(team))
 
     def _send_teams(self) -> None:
-        if EXTENSION_TEAMSANDSCORES not in self.proto_extensions:
-            return
-        packet = self.protocol.make_teams_packet()
-        if packet is not None:
-            self.send_contained(packet)
+        # called from the update loop: a failure must not stop it, or lose
+        # what the client is still to be sent
+        try:
+            if not self.has_teams_and_scores():
+                return
+            packet = self.protocol.make_teams_packet()
+            if packet is not None:
+                self.send_contained(packet)
+        except Exception:
+            log.failure("could not send the teams to {player}", player=self)
 
     def _send_scores(self) -> None:
-        if EXTENSION_TEAMSANDSCORES not in self.proto_extensions:
-            return
-        packet = self.protocol.make_scores_packet()
-        if packet is not None:
-            self.send_contained(packet)
+        try:
+            if not self.has_teams_and_scores():
+                return
+            packet = self.protocol.make_scores_packet()
+            if packet is not None:
+                self.send_contained(packet)
+        except Exception:
+            log.failure("could not send the scores to {player}", player=self)
+
+    def _send_dead_players(self) -> None:
+        # send kill packets for dead players
+        for player in self.protocol.players.values():
+            if (player.player_id != self.player_id and player.world_object
+                    and player.world_object.dead):
+                kill_action = loaders.KillAction()
+                kill_action.killer_id = player.player_id
+                kill_action.player_id = player.player_id
+                kill_action.kill_type = FALL_KILL
+                self.send_contained(kill_action)
+
+    def is_teammate(self, other: 'ServerConnection') -> bool:
+        """whether the other player is on this player's side. In SOLO the
+        players on team 0 play for themselves; an unlisted team is still a
+        team."""
+        if other is self:
+            return True
+        team = self.team
+        if team is None or team is not other.team:
+            return False
+        if team.spectator:
+            return True
+        return not (getattr(self.protocol, 'solo', False) is True
+                    and team.id == 0)
 
     @register_packet_handler(loaders.ExistingPlayer)
     @register_packet_handler(loaders.ShortPlayerData)
@@ -187,17 +363,23 @@ class ServerConnection(BaseConnection):
             return
 
         old_team = self.team
-        team = self.protocol.teams[contained.team]
+        spectators = self.protocol.team_spectator
+        team = self.protocol.teams.get(contained.team)
         log.debug("{user} wants to join {team}",
                   user=self, team=team, teamid=contained.team)
+        held = self.is_held()
+        if team is None or held:
+            # no such team, or a client that cannot show the teams of this
+            # map: it watches
+            team = spectators
 
         ret = self.on_team_join(team)
-        if ret is False:
-            team = self.protocol.team_spectator
+        if ret is False or held:
+            team = spectators
         elif ret is not None:
             team = ret
         elif not self._may_join(team):
-            team = self.protocol.team_spectator
+            team = spectators
 
         self.team = team
         if self.name is None:
@@ -218,15 +400,7 @@ class ServerConnection(BaseConnection):
             if self.world_object is not None:
                 self.world_object.delete()
                 self.world_object = None
-        # send kill packets for dead players
-        for player in self.protocol.players.values():
-            if (player.player_id != self.player_id and player.world_object
-                    and player.world_object.dead):
-                kill_action = loaders.KillAction()
-                kill_action.killer_id = player.player_id
-                kill_action.player_id = player.player_id
-                kill_action.kill_type = FALL_KILL
-                self.send_contained(kill_action)
+        self._send_dead_players()
 
         self.spawn()
 
@@ -686,6 +860,7 @@ class ServerConnection(BaseConnection):
             for player in self.protocol.players.values():
                 if not player.deaf:
                     if team is None or team is player.team:
+                        # a held client is not sent it, see hold_allows
                         player.send_contained(contained)
             self.on_chat_sent(value, global_message)
 
@@ -711,7 +886,11 @@ class ServerConnection(BaseConnection):
     def on_team_change_recieved(self, contained):
         if not self.name:
             return
-        team = self.protocol.teams[contained.team]
+        team = self.protocol.teams.get(contained.team)
+        if team is None or self.is_held():
+            # no such team, or a client that cannot show the teams of this
+            # map and stays on the spectators
+            return
         ret = self.on_team_join(team)
         if ret is False:
             return
@@ -751,7 +930,8 @@ class ServerConnection(BaseConnection):
             log.debug("not sending version request to OpenSpades <= 0.1.3")
         else:
             ext_info = loaders.ProtocolExtensionInfo()
-            ext_info.extensions = self.protocol.available_proto_extensions
+            ext_info.extensions = list(getattr(
+                self.protocol, 'available_proto_extensions', None) or ())
             self.send_contained(ext_info)
         self.on_client_info()
 
@@ -992,6 +1172,9 @@ class ServerConnection(BaseConnection):
         self.reset()
 
     def reset(self) -> None:
+        self._stop_hold_notice()
+        self._hold_backlog = None
+        self._hold_overflow = False
         if self.spawn_call is not None:
             self.spawn_call.cancel()
             self.spawn_call = None
@@ -1008,7 +1191,7 @@ class ServerConnection(BaseConnection):
     def hit(self, value, by=None, kill_type=WEAPON_KILL):
         if self.hp is None:
             return
-        if by is not None and self.team is by.team:
+        if by is not None and self.is_teammate(by):
             friendly_fire = self.protocol.friendly_fire
             friendly_fire_on_grief = self.protocol.friendly_fire_on_grief
             if not friendly_fire:
@@ -1193,7 +1376,7 @@ class ServerConnection(BaseConnection):
         y = int(math.floor(y))
         z = int(math.floor(z))
         enemies = [player for player in self.protocol.players.values()
-                   if player.team is not self.team
+                   if not self.is_teammate(player)
                    and not player.team.spectator]
         for player_list in (enemies, (self,)):
             for player in player_list:
@@ -1257,14 +1440,25 @@ class ServerConnection(BaseConnection):
         if not self.map_data.data_left():
             log.debug("done sending map data to {player}", player=self)
             self.map_data = None
+            saved_loaders, self.saved_loaders = self.saved_loaders or [], None
+            held = self.is_held()
+            if held:
+                # it is sent State Data and what is about itself; the rest
+                # waits in case it negotiates the extension
+                self._hold_backlog = []
+                self._hold_overflow = False
             # Teams goes before the first Existing Player, the full Scores
             # after State Data and after any older one saved meanwhile
             self._send_teams()
-            for data in self.saved_loaders:
+            for data in saved_loaders:
+                if held and not self.hold_allows(data):
+                    self.hold_back(data)
+                    continue
                 packet = enet.Packet(bytes(data), enet.PACKET_FLAG_RELIABLE)
                 self.peer.send(0, packet)
-            self.saved_loaders = None
             self._send_scores()
+            if held:
+                self._start_hold_notice()
             self.on_join()
             return
         for _ in range(10):
