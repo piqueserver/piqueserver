@@ -20,6 +20,7 @@ from pyspades.vxl import VXLData
 EXT_PACKET = 0x77
 TEAMS = (EXT_PACKET, 0)
 SCORES = (EXT_PACKET, 1)
+NOTICE = player.HOLD_NOTICE.format('Teams and Scores')
 
 
 def generate(packet):
@@ -85,6 +86,7 @@ class Protocol(server.ServerProtocol):
     game_mode = CTF_MODE
     max_score = 0
     rubberband_distance = None
+    max_connections_per_ip = 0
     friendly_fire_on_grief = False
     available_proto_extensions = ((EXTENSION_TEAMSANDSCORES, 1),)
 
@@ -93,8 +95,9 @@ class Protocol(server.ServerProtocol):
         self.clients = {}
         self.entities = []
         self.players = {}
-        self.player_ids = IDPool()
+        self.player_ids = IDPool(stop=255)
         self._create_teams()
+        self._create_extension_holds()
         self.world = world.World()
         self.master_pool = Mock()
         self.pos_table = [(0, 0, 0)]
@@ -788,14 +791,14 @@ class HoldTest(ProtocolTestCase):
     def test_sent_state_data_and_the_notice(self):
         # State Data, not the other player's Existing Player; then told
         self.assertEqual(ids(self.flushed), [15, 17])
-        self.assertEqual(self.chat(self.flushed[1:]), [player.HOLD_NOTICE])
+        self.assertEqual(self.chat(self.flushed[1:]), [NOTICE])
 
     def test_notice_repeats(self):
         self.clock.advance(player.HOLD_NOTICE_INTERVAL - 1)
         self.assertEqual(self.old.peer.take(), [])
         self.clock.advance(1)
         self.assertEqual(self.chat(self.old.peer.take()),
-                         [player.HOLD_NOTICE])
+                         [NOTICE])
         self.clock.pump([player.HOLD_NOTICE_INTERVAL] * 2)
         self.assertEqual(len(self.old.peer.take()), 2)
 
