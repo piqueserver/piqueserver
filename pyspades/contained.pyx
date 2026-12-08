@@ -28,7 +28,8 @@ This module contains the definitions and registrations for the various packets u
 # speed up allocation for packets
 
 from pyspades.common import encode, decode
-from pyspades.constants import NEUTRAL_TEAM, CTF_MODE, TC_MODE
+from pyspades.constants import (NEUTRAL_TEAM, CTF_MODE, TC_MODE,
+                                PACKET_EXT_BASE, EXTENSION_TEAMSANDSCORES)
 from pyspades.loaders cimport Loader
 from pyspades.bytes cimport ByteReader, ByteWriter
 from pyspades.packet import register_packet
@@ -991,3 +992,76 @@ cdef class ProtocolExtensionInfo(Loader):
             writer.writeByte(ext[1])
 
 register_packet(ProtocolExtensionInfo)
+
+
+# The two sub-packets of the Teams and Scores extension share one packet id,
+# so they are not registered: the server only ever writes them.
+
+cdef class TeamsAndScoresTeams(Loader):
+    """Teams and Scores extension (id 0x37, v1), sub-packet 0.
+
+    Every team of the map with its colour and name. ``listed`` is the wire
+    value: the number of teams on the scoreboard, 0 meaning SOLO, which still
+    carries one listed entry, team 0. ``entries`` holds ``(color, name)`` for
+    the listed teams first, then for the ``unlisted`` ones.
+    """
+    id = PACKET_EXT_BASE + EXTENSION_TEAMSANDSCORES
+    sub_id = 0
+
+    cdef public:
+        unsigned int listed, unlisted
+        list entries
+
+    cpdef read(self, ByteReader reader):
+        reader.readByte(True)
+        self.listed = reader.readByte(True)
+        self.unlisted = reader.readByte(True)
+        self.entries = []
+        for _ in range(max(self.listed, 1) + self.unlisted):
+            color = read_team_color(reader)
+            self.entries.append((color, decode(reader.readString())))
+
+    cpdef write(self, ByteWriter writer):
+        writer.writeByte(self.id, True)
+        writer.writeByte(self.sub_id, True)
+        writer.writeByte(self.listed, True)
+        writer.writeByte(self.unlisted, True)
+        for color, name in self.entries:
+            write_team_color(writer, color)
+            writer.writeString(encode(name))
+
+
+cdef class TeamsAndScoresScores(Loader):
+    """Teams and Scores extension (id 0x37, v1), sub-packet 1.
+
+    The target score, 0 for none, and the scores that changed, as
+    ``(id, score)`` pairs in ``teams`` and ``players``. Scores are absolute
+    and signed.
+    """
+    id = PACKET_EXT_BASE + EXTENSION_TEAMSANDSCORES
+    sub_id = 1
+
+    cdef public:
+        unsigned int target
+        list teams, players
+
+    cpdef read(self, ByteReader reader):
+        reader.readByte(True)
+        self.target = reader.readInt(True, False)
+        cdef int team_count = reader.readByte(True)
+        cdef int player_count = reader.readByte(True)
+        self.teams = [(reader.readByte(True), reader.readInt(False, False))
+                      for _ in range(team_count)]
+        self.players = [(reader.readByte(True), reader.readInt(False, False))
+                        for _ in range(player_count)]
+
+    cpdef write(self, ByteWriter writer):
+        writer.writeByte(self.id, True)
+        writer.writeByte(self.sub_id, True)
+        writer.writeInt(self.target, True, False)
+        writer.writeByte(len(self.teams), True)
+        writer.writeByte(len(self.players), True)
+        for entries in (self.teams, self.players):
+            for entry_id, score in entries:
+                writer.writeByte(entry_id, True)
+                writer.writeInt(score, False, False)
