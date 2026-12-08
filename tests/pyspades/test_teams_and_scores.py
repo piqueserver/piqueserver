@@ -26,6 +26,7 @@ def make_protocol():
     prot.players = {}
     prot.scoreboard_teams = None
     for name in ('add_team', 'get_playing_teams', 'make_teams_packet',
+                 'is_team_listed',
                  'get_target_score', '_get_scores', 'make_scores_packet',
                  'update_scores'):
         method = getattr(server.ServerProtocol, name)
@@ -111,6 +112,20 @@ class TeamsTest(unittest.TestCase):
         prot.scoreboard_teams = 3
         packet = prot.make_teams_packet()
         self.assertEqual((packet.listed, packet.unlisted), (3, 0))
+
+    def test_listed(self):
+        prot = make_protocol()
+        bots = prot.add_team('Bots', (9, 8, 7))
+        listed = lambda: [prot.is_team_listed(team) for team in
+                          (prot.team_1, prot.team_2, bots,
+                           prot.team_spectator)]
+        self.assertEqual(listed(), [True, True, False, False])
+        prot.scoreboard_teams = 0
+        self.assertEqual(listed(), [True, False, False, False])
+        prot.scoreboard_teams = 1
+        self.assertEqual(listed(), [True, False, False, False])
+        prot.scoreboard_teams = 3
+        self.assertEqual(listed(), [True, True, True, False])
 
     def test_too_many_listed(self):
         prot = make_protocol()

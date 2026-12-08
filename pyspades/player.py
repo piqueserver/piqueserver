@@ -150,6 +150,13 @@ class ServerConnection(BaseConnection):
             self._send_teams()
             self._send_scores()
 
+    def _may_join(self, team: Team) -> bool:
+        """an unlisted team is the server's to fill: a client may ask for
+        the spectators or a team on the scoreboard. A script that returns a
+        team from on_team_join is the server choosing."""
+        return (self.local or team.spectator
+                or self.protocol.is_team_listed(team))
+
     def _send_teams(self) -> None:
         if EXTENSION_TEAMSANDSCORES not in self.proto_extensions:
             return
@@ -189,6 +196,8 @@ class ServerConnection(BaseConnection):
             team = self.protocol.team_spectator
         elif ret is not None:
             team = ret
+        elif not self._may_join(team):
+            team = self.protocol.team_spectator
 
         self.team = team
         if self.name is None:
@@ -705,6 +714,8 @@ class ServerConnection(BaseConnection):
         team = self.protocol.teams[contained.team]
         ret = self.on_team_join(team)
         if ret is False:
+            return
+        if ret is None and not self._may_join(team):
             return
         team = ret or team
         self.set_team(team)

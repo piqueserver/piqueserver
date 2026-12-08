@@ -158,6 +158,15 @@ class ServerProtocol(BaseProtocol):
         """every team but the spectators, in id order"""
         return [self.team_1, self.team_2] + self.extra_teams
 
+    def is_team_listed(self, team):
+        """whether the scoreboard lists the team, so a player may join it"""
+        if team.spectator:
+            return False
+        listed = self.scoreboard_teams
+        if listed is None:
+            listed = 2
+        return team.id < max(listed, 1)
+
     def make_teams_packet(self):
         """the Teams packet of the Teams and Scores extension, or None when
         the map has the base protocol's two listed teams"""
