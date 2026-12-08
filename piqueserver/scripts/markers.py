@@ -211,13 +211,13 @@ class BaseMarker():
     def send_color(self, sender):
         set_color = SetColor()
         set_color.value = self.color
-        set_color.player_id = 32
+        set_color.player_id = SERVER_PLAYER_ID
         sender(set_color, team=self.team)
 
     def send_block(self, sender, x, y, z, value=BUILD_BLOCK):
         block_action = BlockAction()
         block_action.value = value
-        block_action.player_id = 32
+        block_action.player_id = SERVER_PLAYER_ID
         block_action.x = x
         block_action.y = y
         block_action.z = z
@@ -225,7 +225,7 @@ class BaseMarker():
 
     def send_line(self, sender, x1, y1, z1, x2, y2, z2):
         block_line = BlockLine()
-        block_line.player_id = 32
+        block_line.player_id = SERVER_PLAYER_ID
         block_line.x1 = x1
         block_line.y1 = y1
         block_line.z1 = z1

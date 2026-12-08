@@ -8,7 +8,7 @@ from unittest.mock import patch
 from pyspades import contained, player, server
 from pyspades.bytes import ByteReader
 from pyspades.constants import (CHAT_ALL, ERROR_FULL, EXTENSION_PLAYERLIMIT,
-                                EXTENSION_TEAMSANDSCORES)
+                                EXTENSION_TEAMSANDSCORES, SERVER_PLAYER_ID)
 from pyspades.types import IDPool
 from tests.pyspades import test_teams_and_scores as harness
 from tests.pyspades.test_teams_and_scores import SCORES, TEAMS, ids
@@ -569,3 +569,137 @@ class GenericHoldTest(LimitTestCase):
         bot = self.join(0, local=True)
         self.assertFalse(bot.is_held())
         self.assertIs(bot.team, self.prot.team_1)
+
+
+def hand_packets():
+    """one of each packet a script sends as the server"""
+    set_color = contained.SetColor()
+    set_color.value = 0x102030
+    block_action = contained.BlockAction()
+    block_action.value = 0
+    block_action.x, block_action.y, block_action.z = 1, 2, 3
+    block_line = contained.BlockLine()
+    block_line.x1, block_line.y1, block_line.z1 = 1, 2, 3
+    block_line.x2, block_line.y2, block_line.z2 = 4, 2, 3
+    grenade = contained.GrenadePacket()
+    grenade.value = 0.5
+    grenade.position = (1.0, 2.0, 3.0)
+    grenade.velocity = (0.0, 0.0, 0.0)
+    return [set_color, block_action, block_line, grenade]
+
+
+class ServerHandTest(LimitTestCase):
+    """what a script sends as the server names 255 to a client with Player
+    Limit and 32, as ever, to one without"""
+
+    HAND = [8, 13, 14, 6]
+
+    def send_all(self, player_id=SERVER_PLAYER_ID, **kw):
+        for packet in hand_packets():
+            packet.player_id = player_id
+            self.prot.broadcast_contained(packet, **kw)
+
+    def hand(self, conn):
+        """the (packet id, player id) of what the connection was sent"""
+        return [(data[0], data[1]) for data in conn.peer.take()
+                if data[0] in self.HAND]
+
+    def test_32_seats(self):
+        self.prot.max_players = 32
+        new, old = self.join(0, LIMIT), self.join(1, name='old')
+        new.peer.take()
+        self.send_all()
+        self.assertEqual(self.hand(new), [(i, 255) for i in self.HAND])
+        self.assertEqual(self.hand(old), [(i, 32) for i in self.HAND])
+        self.assertEqual(new.server_player_id(), 255)
+        self.assertEqual(old.server_player_id(), 32)
+
+    def test_the_rest_of_the_packet_is_the_same(self):
+        self.prot.max_players = 32
+        new, old = self.join(0, LIMIT), self.join(1, name='old')
+        new.peer.take()
+        self.send_all()
+        for with_255, with_32 in zip(new.peer.take(), old.peer.take()):
+            self.assertEqual(with_255[:1] + with_255[2:],
+                             with_32[:1] + with_32[2:])
+
+    def test_sent_to_one_client(self):
+        self.prot.max_players = 32
+        new, old = self.join(0, LIMIT), self.join(1, name='old')
+        new.peer.take()
+        for packet in hand_packets():
+            packet.player_id = SERVER_PLAYER_ID
+            new.send_contained(packet)
+            old.send_contained(packet)
+        self.assertEqual(self.hand(new), [(i, 255) for i in self.HAND])
+        self.assertEqual(self.hand(old), [(i, 32) for i in self.HAND])
+
+    def test_a_script(self):
+        from piqueserver.scripts import strongblock
+        self.prot.max_players = 32
+        new, old = self.join(0, LIMIT), self.join(1, name='old')
+        new.peer.take()
+        for conn in (new, old):
+            strongblock.rebuild_block(conn, 1, 2, 3, (1, 2, 3))
+        self.assertEqual(self.hand(new), [(13, 255), (8, 255), (13, 255)])
+        self.assertEqual(self.hand(old), [(13, 32), (8, 32), (13, 32)])
+
+    def test_saved_while_loading(self):
+        self.prot.max_players = 32
+        # what it speaks is known when the map is done
+        new, old = self.connect(), self.connect()
+        self.send_all(save=True)
+        self.negotiate(new, LIMIT)
+        self.assertEqual([(d[0], d[1]) for d in self.load(new)
+                          if d[0] in self.HAND],
+                         [(i, 255) for i in self.HAND])
+        self.assertEqual([(d[0], d[1]) for d in self.load(old)
+                          if d[0] in self.HAND],
+                         [(i, 32) for i in self.HAND])
+
+    def test_above_32_seats(self):
+        new, old = self.join(0, LIMIT), self.join(1, name='old')
+        self.assertTrue(old.is_held())
+        new.peer.take()
+        self.send_all(save=True)
+        self.assertEqual(self.hand(new), [(i, 255) for i in self.HAND])
+        # held: it is sent none of it
+        self.assertEqual(old.peer.take(), [])
+        # and when it is let go, the id it can take
+        self.prot.max_players = 32
+        self.prot.update_holds()
+        self.assertEqual(self.hand(old), [(i, 32) for i in self.HAND])
+
+    def test_255_is_not_a_high_player(self):
+        self.prot.max_players = 32
+        old = self.join(1)
+        for packet in hand_packets():
+            packet.player_id = SERVER_PLAYER_ID
+            data = harness.generate(packet)
+            self.assertFalse(player.names_high_player(old, data))
+            self.assertIsNone(old.hold_filter(data))
+
+    def test_a_script_that_still_sends_32(self):
+        # nothing changes for it: no player has the id at 32 seats
+        self.prot.max_players = 32
+        new, old = self.join(0, LIMIT), self.join(1, name='old')
+        new.peer.take()
+        self.send_all(player_id=32)
+        self.assertEqual(self.hand(new), [(i, 32) for i in self.HAND])
+        self.assertEqual(self.hand(old), [(i, 32) for i in self.HAND])
+
+    def test_a_player_with_id_32_is_not_the_server(self):
+        self.prot.max_players = 32
+        self.fill(33)
+        new, old = self.join(0, LIMIT), self.join(1, name='old')
+        new.peer.take()
+        old.peer.take()
+        self.send_all(player_id=32)
+        self.assertEqual(self.hand(new), [(i, 32) for i in self.HAND])
+        self.assertEqual(self.hand(old), [])
+        self.send_all()
+        self.assertEqual(self.hand(old), [(i, 32) for i in self.HAND])
+
+    def test_local_connections(self):
+        bot = self.join(0, local=True)
+        self.assertEqual(bot.server_player_id(), 255)

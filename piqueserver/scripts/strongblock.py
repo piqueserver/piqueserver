@@ -21,9 +21,9 @@ StrongBlock = namedtuple('StrongBlock', 'color owner')
 def rebuild_block(player, x, y, z, color):
     set_color = SetColor()
     set_color.value = make_color(*color)
-    set_color.player_id = 32
+    set_color.player_id = SERVER_PLAYER_ID
     block_action = BlockAction()
-    block_action.player_id = 32
+    block_action.player_id = SERVER_PLAYER_ID
     block_action.x = x
     block_action.y = y
     block_action.z = z

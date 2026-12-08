@@ -42,7 +42,8 @@ example extension from mapname.txt:
 from random import choice
 from piqueserver.commands import command, admin
 from twisted.internet.reactor import callLater
-from pyspades.constants import DESTROY_BLOCK, SPADE_DESTROY, BUILD_BLOCK
+from pyspades.constants import (DESTROY_BLOCK, SPADE_DESTROY, BUILD_BLOCK,
+                                SERVER_PLAYER_ID)
 from pyspades.collision import collision_3d
 from pyspades.common import Vertex3, make_color
 from pyspades.contained import GrenadePacket, BlockAction, SetColor
@@ -121,7 +122,7 @@ class Minefield:
         block_action.x = x
         block_action.y = y
         block_action.z = z
-        block_action.player_id = 32
+        block_action.player_id = SERVER_PLAYER_ID
         protocol.map.set_point(x, y, z, color)
         block_action.value = DESTROY_BLOCK
         protocol.broadcast_contained(block_action, save=True)
@@ -131,7 +132,7 @@ class Minefield:
     def updateColor(self, protocol, color):
         set_color = SetColor()
         set_color.value = make_color(*color)
-        set_color.player_id = 32
+        set_color.player_id = SERVER_PLAYER_ID
         protocol.broadcast_contained(set_color, save=True)
         return color
 
@@ -162,7 +163,7 @@ class Minefield:
         grenade.name = MINEFIELD_MINE_ENT
         grenade_packet = GrenadePacket()
         grenade_packet.value = grenade.fuse
-        grenade_packet.player_id = 32
+        grenade_packet.player_id = SERVER_PLAYER_ID
         grenade_packet.position = position.get()
         grenade_packet.velocity = velocity.get()
         protocol.broadcast_contained(grenade_packet)

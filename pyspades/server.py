@@ -393,7 +393,7 @@ class ServerProtocol(BaseProtocol):
             if player.saved_loaders is not None:
                 if save:
                     player.saved_loaders.append(data)
-            elif not player.lacking_extensions():
+            elif player.is_plain():
                 player.peer.send(0, packet)
             else:
                 # a client held on the spectators is sent nothing about

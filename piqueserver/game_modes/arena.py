@@ -44,7 +44,8 @@ import random
 import math
 from pyspades.contained import BlockAction, SetColor, BlockLine
 from pyspades import world
-from pyspades.constants import DESTROY_BLOCK, TEAM_CHANGE_KILL, CTF_MODE
+from pyspades.constants import (DESTROY_BLOCK, TEAM_CHANGE_KILL, CTF_MODE,
+                                SERVER_PLAYER_ID)
 from twisted.internet import reactor
 from piqueserver.commands import command, admin
 
@@ -199,7 +200,7 @@ class Gate:
         block_line = BlockLine()
         set_color = SetColor()
         set_color.value = make_color(*self.color)
-        set_color.player_id = block_line.player_id = 32
+        set_color.player_id = block_line.player_id = SERVER_PLAYER_ID
         self.protocol_obj.broadcast_contained(set_color, save=True)
         for block_line_ in self.blocks:
             start_block, end_block = block_line_
@@ -217,7 +218,7 @@ class Gate:
     def destroy_gate(self):
         map_ = self.protocol_obj.map
         block_action = BlockAction()
-        block_action.player_id = 32
+        block_action.player_id = SERVER_PLAYER_ID
         block_action.value = DESTROY_BLOCK
         for block in self.support_blocks:  # optimize wire traffic
             if map_.get_solid(*block):

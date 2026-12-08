@@ -77,6 +77,11 @@ PLAYER_FIRST_IDS = HOLD_PLAYER_IDS | frozenset(loader.id for loader in (
     loaders.ChatMessage, loaders.IntelCapture, loaders.IntelPickup,
     loaders.IntelDrop, loaders.ChangeTeam))
 WORLD_UPDATE_ITEM_SIZE = 24
+# what the server does with no player behind it: a script sends these as
+# SERVER_PLAYER_ID, see ServerConnection.server_player_id
+SERVER_HAND_IDS = frozenset(loader.id for loader in (
+    loaders.SetColor, loaders.BlockAction, loaders.BlockLine,
+    loaders.GrenadePacket))
 
 
 def names_high_player(connection, data: bytes) -> bool:
@@ -99,7 +104,14 @@ def names_high_player(connection, data: bytes) -> bool:
     if packet_id == loaders.KillAction.id and len(data) > 2 and (
             MAX_LEGACY_PLAYERS <= data[2] < SERVER_PLAYER_ID):
         return True
-    return MAX_LEGACY_PLAYERS <= data[1] < SERVER_PLAYER_ID
+    if not MAX_LEGACY_PLAYERS <= data[1] < SERVER_PLAYER_ID:
+        # a player it holds, or the server: 255 is never a player
+        return False
+    if packet_id in SERVER_HAND_IDS:
+        # an id past its players with nobody behind it is the server's
+        # hand, as scripts have always sent it
+        return data[1] in connection.protocol.players
+    return True
 
 
 def is_teams_and_scores(connection, data: bytes) -> bool:
@@ -399,7 +411,7 @@ class ServerConnection(BaseConnection):
         client is not sent for when it is let go."""
         lacking = self.lacking_extensions()
         if not lacking:
-            return data
+            return self._to_server_player_id(data)
         if active is None:
             active = self.protocol.extension_holds.active()
         in_game = self._in_game()
@@ -415,7 +427,9 @@ class ServerConnection(BaseConnection):
                 self._release_hold()
                 if self.disconnected:
                     return None
-            return None if self._is_unsafe(data) else data
+            if self._is_unsafe(data):
+                return None
+            return self._to_server_player_id(data)
         if in_game and self._hold_backlog is None:
             # held from now on; update_hold does the rest
             self._hold_backlog = []
@@ -426,8 +440,37 @@ class ServerConnection(BaseConnection):
             self.hold_back(data)
         return out
 
+    def is_plain(self) -> bool:
+        """whether this client is sent every packet as it is: it lacks no
+        extension that changes what it may be sent"""
+        return self.local or (
+            self.has_extension(EXTENSION_PLAYERLIMIT)
+            and not self.lacking_extensions())
+
+    def server_player_id(self) -> int:
+        """the player id this client is sent for what the server does with
+        no player behind it, a block built or a grenade thrown: 255, which
+        Player Limit keeps for the server, or 32, the first id past the
+        players of a client without it.
+
+        A script does not call this: it sets ``player_id`` to
+        ``SERVER_PLAYER_ID`` in a Set Color, Block Action, Block Line or
+        Grenade packet and sends it as any other, and each client is sent
+        the id it can take."""
+        if self.local or self.has_extension(EXTENSION_PLAYERLIMIT):
+            return SERVER_PLAYER_ID
+        return LEGACY_SERVER_HAND_ID
+
+    def _to_server_player_id(self, data: bytes) -> bytes:
+        if (len(data) > 1 and data[1] == SERVER_PLAYER_ID
+                and data[0] in SERVER_HAND_IDS):
+            told = self.server_player_id()
+            if told != SERVER_PLAYER_ID:
+                data = bytes((data[0], told)) + bytes(data[2:])
+        return data
+
     def send_contained(self, contained, sequence=False):
-        if not self.lacking_extensions():
+        if self.is_plain():
             return BaseConnection.send_contained(self, contained, sequence)
         if self.disconnected:
             return
@@ -479,6 +522,7 @@ class ServerConnection(BaseConnection):
             data = bytes(data)
             if self._is_unsafe(data):
                 continue
+            data = self._to_server_player_id(data)
             self.peer.send(0, enet.Packet(data, enet.PACKET_FLAG_RELIABLE))
         if backlog is not None:
             self._send_intel_carriers()
@@ -1709,8 +1753,8 @@ class ServerConnection(BaseConnection):
             # held client is sent State Data and what is about itself; the
             # rest is kept for when nothing holds it any more
             self._send_teams()
-            active = self.protocol.extension_holds.active() if (
-                self.lacking_extensions()) else ()
+            active = () if self.is_plain() else (
+                self.protocol.extension_holds.active())
             for data in saved_loaders:
                 data = self.filter_outgoing(bytes(data), active, save=True)
                 if data is None:

@@ -85,6 +85,11 @@ MAX_PLAYERS = 255
 SERVER_PLAYER_ID = 255
 # what the server speaks as to a client that holds 32 players
 LEGACY_SERVER_PLAYER_ID = 35
+# and what it builds, colours and throws as to such a client: the first id
+# past its players, which scripts have always used. A script names the
+# server with SERVER_PLAYER_ID; ServerConnection.server_player_id() is what
+# each client is sent in its place.
+LEGACY_SERVER_HAND_ID = 32
 
 EXTENSION_TEAMSANDSCORES = 0x37
 EXTENSION_PLAYERLIMIT = 192

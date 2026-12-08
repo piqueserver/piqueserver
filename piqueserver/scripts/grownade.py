@@ -62,7 +62,7 @@ from twisted.internet.reactor import seconds
 from twisted.internet.task import LoopingCall
 from pyspades.contained import BlockAction, SetColor
 from pyspades.common import make_color
-from pyspades.constants import BUILD_BLOCK
+from pyspades.constants import BUILD_BLOCK, SERVER_PLAYER_ID
 from piqueserver.commands import command, player_only
 from piqueserver.config import config
 
@@ -222,13 +222,13 @@ class BuildQueue:
             if color != last_color:
                 set_color = SetColor()
                 set_color.value = make_color(*color)
-                set_color.player_id = 32
+                set_color.player_id = SERVER_PLAYER_ID
                 self.protocol.broadcast_contained(set_color, save=True)
                 last_color = color
             if not self.protocol.map.get_solid(x, y, z):
                 block_action = BlockAction()
                 block_action.value = BUILD_BLOCK
-                block_action.player_id = 32
+                block_action.player_id = SERVER_PLAYER_ID
                 block_action.x = x
                 block_action.y = y
                 block_action.z = z

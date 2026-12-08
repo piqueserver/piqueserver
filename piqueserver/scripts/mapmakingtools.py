@@ -2,7 +2,8 @@ from math import atan2, sqrt, pi
 
 from piqueserver.commands import command
 from pyspades.contained import BlockAction, SetColor
-from pyspades.constants import BUILD_BLOCK, DESTROY_BLOCK
+from pyspades.constants import (BUILD_BLOCK, DESTROY_BLOCK,
+                                SERVER_PLAYER_ID)
 
 EAST = 0
 SOUTH = 1
@@ -26,7 +27,7 @@ def get_color_tuple(color):
     return (r, g, b, a)
 
 
-def set_color(prt, color, player_id=32):
+def set_color(prt, color, player_id=SERVER_PLAYER_ID):
     c = SetColor()
     c.player_id = player_id
     c.value = color
@@ -39,7 +40,7 @@ def add_block(
         y,
         z,
         color,
-        player_id=32,
+        player_id=SERVER_PLAYER_ID,
         mirror_x=False,
         mirror_y=False):
     if x >= 0 and x < 512 and y >= 0 and y < 512 and z >= 0 and z < 64:
@@ -74,7 +75,7 @@ def remove_block(prt, x, y, z, mirror_x=False, mirror_y=False):
             remove_block(prt, x2, y2, z, False, False)
         if prt.map.get_solid(x, y, z):
             block_action = BlockAction()
-            block_action.player_id = 32
+            block_action.player_id = SERVER_PLAYER_ID
             block_action.value = DESTROY_BLOCK
             block_action.x = x
             block_action.y = y
@@ -218,7 +219,7 @@ def pattern_r(connection, copies=1):
                 if connection.protocol.map.get_solid(xx, yy, zz):
                     color = make_color_tuple(
                         connection.protocol.map.get_point(xx, yy, zz)[1])
-                    set_color(connection.protocol, color, 32)
+                    set_color(connection.protocol, color, SERVER_PLAYER_ID)
                     for i in range(1, copies + 1):
                         z_offset = delta_z * i
                         add_block(
@@ -227,7 +228,7 @@ def pattern_r(connection, copies=1):
                             yy,
                             zz - z_offset,
                             color,
-                            32,
+                            SERVER_PLAYER_ID,
                             connection.mirror_x,
                             connection.mirror_y)
 
