@@ -274,11 +274,13 @@ class FeatureConnection(ServerConnection):
                     return False
         if team.locked:
             self.send_chat('Team is locked')
-            if not team.spectator and not team.other.locked:
+            if (not team.spectator and team.other is not None
+                    and not team.other.locked):
                 return team.other
             return False
         balanced_teams = self.protocol.balanced_teams
-        if balanced_teams and not team.spectator:
+        if (balanced_teams and not team.spectator
+                and team.other is not None):
             other_team = team.other
             if other_team.count() < team.count() + 1 - balanced_teams:
                 if other_team.locked:

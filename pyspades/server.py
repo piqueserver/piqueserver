@@ -27,7 +27,7 @@ import traceback
 from pyspades.protocol import BaseProtocol
 from pyspades.constants import (
     CTF_MODE, TC_MODE, GAME_VERSION, MIN_TERRITORY_COUNT, MAX_TERRITORY_COUNT,
-    UPDATE_FREQUENCY, UPDATE_FPS, NETWORK_FPS)
+    UPDATE_FREQUENCY, UPDATE_FPS, NETWORK_FPS, EXTENSION_TEAMSANDSCORES)
 from pyspades.types import IDPool
 from pyspades.master import MasterPool
 from pyspades.team import Team
@@ -85,6 +85,11 @@ class ServerProtocol(BaseProtocol):
     version = GAME_VERSION
     respawn_waves = False
     master_hosts: List[MasterHostDict]
+    # Teams and Scores extension: how many teams the scoreboard lists. None
+    # keeps the base protocol's two teams, 0 is SOLO (one list, team 0).
+    # Teams past the listed ones are sent as unlisted. Clients take it once
+    # per map, so a change applies from the next map.
+    scoreboard_teams = None
 
     def __init__(self, *arg, **kw):
         # +2 to allow server->master and master->server connection since enet
@@ -135,6 +140,88 @@ class ServerProtocol(BaseProtocol):
         }
         self.team_1.other = self.team_2
         self.team_2.other = self.team_1
+        self.extra_teams = []
+        self._sent_scores = ({}, {}, 0)
+
+    def add_team(self, name, color):
+        """add a team past the base two, for clients with the Teams and
+        Scores extension. It has no intel, base or territory, and other
+        clients see its players as spectators."""
+        team = self.team_class(2 + len(self.extra_teams), name, color,
+                               False, self)
+        team.initialize()
+        self.extra_teams.append(team)
+        self.teams[team.id] = team
+        return team
+
+    def get_playing_teams(self):
+        """every team but the spectators, in id order"""
+        return [self.team_1, self.team_2] + self.extra_teams
+
+    def make_teams_packet(self):
+        """the Teams packet of the Teams and Scores extension, or None when
+        the map has the base protocol's two listed teams"""
+        teams = self.get_playing_teams()
+        listed = self.scoreboard_teams
+        if listed is None:
+            if not self.extra_teams:
+                return None
+            listed = 2
+        if not 0 <= listed <= len(teams):
+            raise ValueError("scoreboard_teams must be at most the {} teams "
+                             "there are".format(len(teams)))
+        packet = loaders.TeamsAndScoresTeams()
+        packet.listed = listed
+        packet.unlisted = len(teams) - max(listed, 1)
+        packet.entries = [(team.color, team.name) for team in teams]
+        return packet
+
+    def get_target_score(self):
+        """the score that wins, 0 for none"""
+        return max(self.max_score or 0, 0)
+
+    def _get_scores(self):
+        teams = {team.id: team.score or 0 for team in self.get_playing_teams()}
+        players = {player.player_id: player.kills
+                   for player in self.players.values()}
+        return teams, players, self.get_target_score()
+
+    def make_scores_packet(self):
+        """a Scores packet with the target and every score not at 0, or None
+        when all of it is at its default"""
+        teams, players, target = self._get_scores()
+        packet = loaders.TeamsAndScoresScores()
+        packet.target = target
+        packet.teams = [item for item in teams.items() if item[1]]
+        packet.players = [item for item in players.items() if item[1]]
+        if not (target or packet.teams or packet.players):
+            return None
+        return packet
+
+    def update_scores(self):
+        """send the scores and the target that changed since the last call
+        to every client with the Teams and Scores extension. Scripts change
+        ``player.kills``, ``team.score`` and ``max_score`` directly, so the
+        changes are found by comparing rather than hooked."""
+        teams, players, target = scores = self._get_scores()
+        sent_teams, sent_players, sent_target = self._sent_scores
+        self._sent_scores = scores
+        packet = loaders.TeamsAndScoresScores()
+        packet.target = target
+        # a score that was never sent, or whose player left, is 0 on clients
+        packet.teams = [(team_id, score) for team_id, score in teams.items()
+                        if sent_teams.get(team_id, 0) != score]
+        packet.players = [(player_id, score)
+                          for player_id, score in players.items()
+                          if sent_players.get(player_id, 0) != score]
+        if not (packet.teams or packet.players or target != sent_target):
+            return
+        # not saved for a client still loading the map: it gets every score
+        # once the map is sent
+        self.broadcast_contained(
+            packet,
+            rule=lambda player:
+                EXTENSION_TEAMSANDSCORES in player.proto_extensions)
 
     @property
     def blue_team(self):
@@ -261,6 +348,7 @@ class ServerProtocol(BaseProtocol):
             # Update network
             if time.monotonic() - self.last_network_update >= 1 / NETWORK_FPS:
                 self.last_network_update = self.world_time
+                self.update_scores()
                 self.update_network()
 
             # Notify if update uses more than 70% of time budget
@@ -301,8 +389,8 @@ class ServerProtocol(BaseProtocol):
         self.map = map_obj
         self.world.map = map_obj
         self.on_map_change(map_obj)
-        self.team_1.initialize()
-        self.team_2.initialize()
+        for team in self.get_playing_teams():
+            team.initialize()
         if self.game_mode == TC_MODE:
             self.reset_tc()
         self.players = {}
@@ -325,8 +413,8 @@ class ServerProtocol(BaseProtocol):
         player is the player which should be awarded the necessary captures to
         end the game
         """
-        self.team_1.initialize()
-        self.team_2.initialize()
+        for team in self.get_playing_teams():
+            team.initialize()
         if self.game_mode == CTF_MODE:
             if player is None:
                 player = list(self.players.values())[0]

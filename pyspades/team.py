@@ -42,7 +42,8 @@ class Team:
             return
         self.score = 0
         self.kills = 0
-        if self.protocol.game_mode == CTF_MODE:
+        # the objectives are between teams 0 and 1 only
+        if self.protocol.game_mode == CTF_MODE and self.id in (0, 1):
             self.set_flag()
             self.set_base()
 
@@ -79,6 +80,10 @@ class Team:
         return self.get_random_location(True)
 
     def get_random_location(self, force_land: bool = False) -> Tuple[int, int, int]:
+        if self.id > 1:
+            # a team past the base two has no side of the map
+            return self.protocol.get_random_location(force_land, (
+                0, 128, 512, 384))
         x_offset = self.id * 384
         return self.protocol.get_random_location(force_land, (
             x_offset, 128, 128 + x_offset, 384))

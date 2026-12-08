@@ -143,6 +143,26 @@ class ServerConnection(BaseConnection):
         log.debug("received extinfo {extinfo} from {player}",
                   extinfo=self.proto_extensions,
                   player=self)
+        if (self.player_id is not None and self.saved_loaders is None
+                and self.map_data is None):
+            # the map was sent before the client answered: its Teams and
+            # Scores packets could not go out in their place, so they go now
+            self._send_teams()
+            self._send_scores()
+
+    def _send_teams(self) -> None:
+        if EXTENSION_TEAMSANDSCORES not in self.proto_extensions:
+            return
+        packet = self.protocol.make_teams_packet()
+        if packet is not None:
+            self.send_contained(packet)
+
+    def _send_scores(self) -> None:
+        if EXTENSION_TEAMSANDSCORES not in self.proto_extensions:
+            return
+        packet = self.protocol.make_scores_packet()
+        if packet is not None:
+            self.send_contained(packet)
 
     @register_packet_handler(loaders.ExistingPlayer)
     @register_packet_handler(loaders.ShortPlayerData)
@@ -244,7 +264,7 @@ class ServerConnection(BaseConnection):
         if self.filter_visibility_data:
             return
         game_mode = self.protocol.game_mode
-        if game_mode == CTF_MODE:
+        if game_mode == CTF_MODE and self.team.other is not None:
             other_flag = self.team.other.flag
             if vector_collision(self.world_object.position,
                                 self.team.base):
@@ -1161,7 +1181,10 @@ class ServerConnection(BaseConnection):
         x = int(math.floor(x))
         y = int(math.floor(y))
         z = int(math.floor(z))
-        for player_list in (self.team.other.get_players(), (self,)):
+        enemies = [player for player in self.protocol.players.values()
+                   if player.team is not self.team
+                   and not player.team.spectator]
+        for player_list in (enemies, (self,)):
             for player in player_list:
                 if not player.hp:
                     continue
@@ -1223,10 +1246,14 @@ class ServerConnection(BaseConnection):
         if not self.map_data.data_left():
             log.debug("done sending map data to {player}", player=self)
             self.map_data = None
+            # Teams goes before the first Existing Player, the full Scores
+            # after State Data and after any older one saved meanwhile
+            self._send_teams()
             for data in self.saved_loaders:
                 packet = enet.Packet(bytes(data), enet.PACKET_FLAG_RELIABLE)
                 self.peer.send(0, packet)
             self.saved_loaders = None
+            self._send_scores()
             self.on_join()
             return
         for _ in range(10):
